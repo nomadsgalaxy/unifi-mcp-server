@@ -458,6 +458,7 @@ class UniFiClient:
         endpoint: str,
         json_data: dict[str, Any],
         params: dict[str, Any] | None = None,
+        retry: bool = True,
     ) -> dict[str, Any]:
         """Make a PUT request.
 
@@ -465,11 +466,18 @@ class UniFiClient:
             endpoint: API endpoint path
             json_data: JSON request body
             params: Query parameters
+            retry: False sends it once, for writes that must not be replayed later
 
         Returns:
             Response data
         """
-        return await self._request("PUT", endpoint, params=params, json_data=json_data)
+        return await self._request(
+            "PUT",
+            endpoint,
+            params=params,
+            json_data=json_data,
+            retry_count=0 if retry else self.settings.max_retries,
+        )
 
     async def delete(self, endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Make a DELETE request.

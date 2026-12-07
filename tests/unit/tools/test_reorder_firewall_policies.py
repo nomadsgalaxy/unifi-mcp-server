@@ -82,7 +82,10 @@ class FakeController:
         pid = endpoint.rsplit("/", 1)[1]
         return copy.deepcopy(self.policies[pid])
 
-    async def put(self, endpoint: str, json_data: dict, params: dict | None = None) -> Any:
+    async def put(
+        self, endpoint: str, json_data: dict, params: dict | None = None, retry: bool = True
+    ) -> Any:
+        assert retry is False, "the reorder PUT must not be retried"
         self.puts.append((endpoint, json_data, params))
         if self.put_error:
             raise self.put_error
@@ -152,9 +155,9 @@ async def test_write_requires_confirm(settings, fake):
         ([A, B, D], "missing=['cccc"),
         (
             [A, B, D, C, "ffffffff-0000-0000-0000-000000000009"],
-            "not_in_this_pair_before_system=['ffff",
+            "not_in_this_pair=['ffff",
         ),
-        ([A, B, D, C, OTHER], "not_in_this_pair_before_system=['eeee"),  # cross-zone ID
+        ([A, B, D, C, OTHER], "not_in_this_pair=['eeee"),  # cross-zone ID
         ([A, B, D, OTHER], "missing=['cccc"),  # swapping in a cross-zone ID
     ],
 )
@@ -165,13 +168,31 @@ async def test_rejects_bad_id_sets(settings, fake, ids, needle):
     assert fake.puts == []
 
 
-async def test_after_system_defined_bucket_is_preserved(settings, fake):
+async def test_after_system_defined_list_kept_by_default(settings, fake):
     fake.before, fake.after = [A, B, C], [D]
-    with pytest.raises(ValueError, match="not_in_this_pair_before_system"):
-        await run(settings, [A, B, D, C], confirm=True)
     result = await run(settings, [B, A, C], confirm=True)
-    assert fake.puts[0][1]["orderedFirewallPolicyIds"]["afterSystemDefined"] == [D]
+    assert fake.puts[0][1]["orderedFirewallPolicyIds"] == {
+        "beforeSystemDefined": [B, A, C],
+        "afterSystemDefined": [D],
+    }
     assert result["status"] == "success"
+
+
+async def test_after_system_defined_list_can_be_reordered(settings, fake):
+    fake.before, fake.after = [A, B, C], [D]
+    with pytest.raises(ValueError, match="duplicates=\\['dddd"):
+        await run(settings, [A, B, D, C], confirm=True)  # D still in the default after list
+    result = await run(settings, [A, B, D, C], after_system_defined_ids=[], confirm=True)
+    assert fake.puts[0][1]["orderedFirewallPolicyIds"] == {
+        "beforeSystemDefined": [A, B, D, C],
+        "afterSystemDefined": [],
+    }
+    assert result["status"] == "success"
+
+
+async def test_dry_run_wins_over_confirm(settings, fake):
+    result = await run(settings, [A, B, D, C], dry_run=True, confirm=True)
+    assert result["status"] == "dry_run" and fake.puts == []
 
 
 async def test_no_change_does_not_write(settings, fake):
@@ -215,8 +236,8 @@ async def test_api_error_reports_state_without_retry(settings, fake):
 async def test_readback_flags_non_index_changes(settings, fake):
     real_put = fake.put
 
-    async def put_and_flip(endpoint, json_data, params=None):
-        out = await real_put(endpoint, json_data, params)
+    async def put_and_flip(endpoint, json_data, params=None, retry=True):
+        out = await real_put(endpoint, json_data, params, retry)
         fake.policies[D]["action"] = {"type": "BLOCK"}
         return out
 
@@ -229,3 +250,56 @@ async def test_rejects_policy_outside_pair_listed_by_controller(settings, fake):
     fake.before = [A, B, C, D, OTHER]
     with pytest.raises(APIError, match="in this zone pair but it is"):
         await run(settings, [A, B, C, D, OTHER], dry_run=True)
+
+
+async def test_readback_flags_ordering_mismatch(settings, fake):
+    real_put = fake.put
+
+    async def put_wrong(endpoint, json_data, params=None, retry=True):
+        await real_put(endpoint, json_data, params, retry)
+        fake.before = [A, B, C, D]  # controller ignored the new order
+        return json_data
+
+    fake.put = put_wrong
+    with pytest.raises(APIError, match="ordering read back as"):
+        await run(settings, [A, B, D, C], confirm=True)
+
+
+async def test_real_client_sends_put_once_on_timeout(settings, monkeypatch):
+    """Drive the real UniFiClient over a mock transport: a timed-out PUT is not retried."""
+    import httpx
+
+    from src.api.client import UniFiClient
+
+    fake = FakeController()
+    methods: list[str] = []
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr("src.api.client.asyncio.sleep", no_sleep)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "PUT":
+            raise httpx.ReadTimeout("timed out", request=request)
+        params = dict(request.url.params) or None
+        return httpx.Response(200, json=await fake.get(request.url.path, params))
+
+    def make_client(s: Settings) -> UniFiClient:
+        c = UniFiClient(s)
+        c.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        c._authenticated = True
+        return c
+
+    with (
+        patch("src.tools.firewall_policies.UniFiClient", side_effect=make_client),
+        patch("src.tools.firewall_policies.log_audit"),
+    ):
+        with pytest.raises(APIError, match="Reorder PUT failed") as exc:
+            await reorder_firewall_policies(
+                VPN, VPN, [A, B, D, C], site_id=SITE, settings=settings, confirm=True
+            )
+    assert methods.count("PUT") == 1
+    assert settings.max_retries > 0  # the default would otherwise have retried
+    assert f"'beforeSystemDefined': ['{A}', '{B}', '{C}', '{D}']" in str(exc.value)
