@@ -476,6 +476,7 @@ class UniFiClient:
             endpoint,
             params=params,
             json_data=json_data,
+            # Starting at max_retries makes every retry branch in _request give up at once.
             retry_count=0 if retry else self.settings.max_retries,
         )
 
