@@ -1052,3 +1052,191 @@ async def delete_firewall_policy(
             "policy_id": policy_id,
             "action": "deleted",
         }
+
+
+# ---------------------------------------------------------------------------
+# Reordering (official Integration API: /v1/sites/{siteId}/firewall/policies/ordering)
+# ---------------------------------------------------------------------------
+
+
+class ConcurrentChangeError(APIError):
+    """The zone pair's policies or ordering changed between the check and the write."""
+
+
+async def _ordering_snapshot(
+    client: UniFiClient, base: str, params: dict[str, str]
+) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
+    """Fetch the zone pair's ordering plus every user-defined policy in it."""
+    response = await client.get(f"{base}/ordering", params=params)
+    ids = response.get("orderedFirewallPolicyIds") if isinstance(response, dict) else None
+    if not isinstance(ids, dict) or not all(
+        isinstance(ids.get(k), list) for k in ("beforeSystemDefined", "afterSystemDefined")
+    ):
+        raise APIError(f"Unexpected ordering response: {response!r}")
+    ordering = {k: list(ids[k]) for k in ("beforeSystemDefined", "afterSystemDefined")}
+
+    policies: dict[str, dict[str, Any]] = {}
+    for pid in ordering["beforeSystemDefined"] + ordering["afterSystemDefined"]:
+        policy = await client.get(f"{base}/{pid}")
+        if not isinstance(policy, dict) or policy.get("id") != pid:
+            raise APIError(f"Unexpected response for policy {pid}: {policy!r}")
+        src = (policy.get("source") or {}).get("zoneId")
+        dst = (policy.get("destination") or {}).get("zoneId")
+        origin = (policy.get("metadata") or {}).get("origin")
+        if (src, dst) != (params["sourceFirewallZoneId"], params["destinationFirewallZoneId"]):
+            raise APIError(
+                f"Controller listed policy {pid} in this zone pair but it is {src}->{dst}"
+            )
+        if origin == "SYSTEM_DEFINED":
+            raise APIError(f"Controller listed system-defined policy {pid} as user-defined")
+        policies[pid] = policy
+    return ordering, policies
+
+
+def _order_view(ids: list[str], policies: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "position": n,
+            "id": pid,
+            "name": policies[pid].get("name"),
+            "action": (policies[pid].get("action") or {}).get("type"),
+            "enabled": policies[pid].get("enabled"),
+            "index": policies[pid].get("index"),
+        }
+        for n, pid in enumerate(ids, 1)
+    ]
+
+
+async def reorder_firewall_policies(
+    source_zone_id: str,
+    destination_zone_id: str,
+    ordered_ids: list[str],
+    site_id: str = "default",
+    settings: Settings = None,
+    dry_run: bool | str = False,
+    confirm: bool | str = False,
+) -> dict[str, Any]:
+    """Reorder the user-defined firewall policies of ONE source/destination zone pair.
+
+    Uses the official Integration API ordering endpoint, so every ID here is an
+    Integration API UUID (the `id` from list_firewall_zones and the Integration
+    firewall/policies endpoint), not a v2 `firewall-policies` id.
+
+    Only the order changes. `ordered_ids` must be exactly the pair's current
+    user-defined policies placed before the system-defined ones: no duplicates,
+    omissions or IDs from elsewhere. Policies placed after the system-defined
+    ones are kept as they are. Everything is re-fetched and compared right before
+    the single PUT, and the write aborts if anything moved. After the write the
+    policies are read back and any change other than `index` is reported.
+
+    Args:
+        source_zone_id: Integration API source firewall zone UUID
+        destination_zone_id: Integration API destination firewall zone UUID
+        ordered_ids: The pair's user-defined policy UUIDs in the new order
+        site_id: Site identifier (name or UUID)
+        settings: Application settings
+        dry_run: Show the current and new order without writing
+        confirm: Must be True to write
+
+    Returns:
+        Current and new order (dry run), or the order read back after the write
+    """
+    _ensure_local_api(settings)
+    dry = coerce_bool(dry_run)
+    if not dry and not coerce_bool(confirm):
+        raise ValueError(
+            "This reorders live firewall policies. Run with dry_run=True first, "
+            "then pass confirm=True to write."
+        )
+    if not isinstance(ordered_ids, list) or not all(isinstance(i, str) for i in ordered_ids):
+        raise ValueError("ordered_ids must be a list of policy ID strings")
+
+    async with UniFiClient(settings) as client:
+        if not client.is_authenticated:
+            await client.authenticate()
+        site_uuid = await client.resolve_site_id(site_id)
+        base = settings.get_integration_path(f"sites/{site_uuid}/firewall/policies")
+        params = {
+            "sourceFirewallZoneId": source_zone_id,
+            "destinationFirewallZoneId": destination_zone_id,
+        }
+
+        ordering, policies = await _ordering_snapshot(client, base, params)
+        current = ordering["beforeSystemDefined"]
+
+        dupes = sorted({i for i in ordered_ids if ordered_ids.count(i) > 1})
+        missing = [i for i in current if i not in ordered_ids]
+        foreign = [i for i in dict.fromkeys(ordered_ids) if i not in current]
+        if dupes or missing or foreign:
+            raise ValueError(
+                "ordered_ids must be exactly the zone pair's current user-defined policies "
+                f"(before system-defined): duplicates={dupes} missing={missing} "
+                f"not_in_this_pair_before_system={foreign} current_order={current}"
+            )
+
+        result: dict[str, Any] = {
+            "site_id": site_uuid,
+            "source_zone_id": source_zone_id,
+            "destination_zone_id": destination_zone_id,
+            "current_order": _order_view(current, policies),
+            "new_order": _order_view(ordered_ids, policies),
+            "after_system_defined_unchanged": ordering["afterSystemDefined"],
+        }
+        if ordered_ids == current:
+            return {"status": "no_change", **result}
+        if dry:
+            return {"status": "dry_run", **result}
+
+        if await _ordering_snapshot(client, base, params) != (ordering, policies):
+            raise ConcurrentChangeError(
+                "Zone pair changed since it was read; nothing was written. Re-run the dry run."
+            )
+
+        body = {
+            "orderedFirewallPolicyIds": {
+                "beforeSystemDefined": ordered_ids,
+                "afterSystemDefined": ordering["afterSystemDefined"],
+            }
+        }
+        try:
+            await client.put(f"{base}/ordering", json_data=body, params=params)
+        except Exception as err:
+            # No retries or repair: report what the controller holds now.
+            try:
+                now, _ = await _ordering_snapshot(client, base, params)
+                state = f"ordering now: {now}"
+            except Exception as read_err:  # noqa: BLE001
+                state = f"could not read state back: {read_err}"
+            log_audit(
+                operation="reorder_firewall_policies",
+                parameters={"site_id": site_uuid, **params, "ordered_ids": ordered_ids},
+                result="failed",
+                site_id=site_uuid,
+            )
+            raise APIError(f"Reorder PUT failed: {err}. Intended: {body}. {state}") from err
+
+        after, after_policies = await _ordering_snapshot(client, base, params)
+        problems: list[str] = []
+        if after != body["orderedFirewallPolicyIds"]:
+            problems.append(f"ordering read back as {after}")
+        for pid, before in policies.items():
+            now = after_policies.get(pid)
+            if now is None:
+                problems.append(f"policy {pid} missing after write")
+                continue
+            changed = sorted(
+                k for k in set(before) | set(now) if k != "index" and before.get(k) != now.get(k)
+            )
+            if changed:
+                problems.append(f"policy {pid} changed fields other than index: {changed}")
+
+        log_audit(
+            operation="reorder_firewall_policies",
+            parameters={"site_id": site_uuid, **params, "ordered_ids": ordered_ids},
+            result="success" if not problems else "readback_mismatch",
+            site_id=site_uuid,
+        )
+        result["readback_order"] = _order_view(after["beforeSystemDefined"], after_policies)
+        if problems:
+            raise APIError(f"Reorder written but readback does not match: {problems}. {result}")
+        return {"status": "success", **result}
